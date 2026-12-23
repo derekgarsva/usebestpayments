@@ -11,7 +11,76 @@ export type DevEvent = {
   text?: string;
   bigText?: string;
   subText?: string;
+  // Campos parseados por el bot (opcionales hasta que existan los parsers).
+  storeId?: string;
+  bankCode?: string;
+  direction?: "in" | "out" | "unknown";
+  amountMinor?: number;
+  currency?: string;
+  reference?: string;
+  concept?: string;
+  destinationAccount?: string;
 };
+
+export type IntentStatus = "pending" | "matched" | "confirmed" | "review" | "rejected" | "expired";
+
+export type StoredIntent = {
+  id: string;
+  storeId: string;
+  shortCode: string;
+  amountMinor: number;
+  currency: string;
+  bankCode?: string;
+  accountNumber?: string;
+  status: IntentStatus;
+  expiresAt: number;
+  createdAt: string;
+  updatedAt: string;
+};
+
+/** Append-only intent snapshots; the last row for an id wins. */
+export class IntentStore {
+  private readonly file: string;
+  private readonly latest = new Map<string, StoredIntent>();
+
+  constructor(dir = process.env.UBP_DATA_DIR ?? "data") {
+    this.file = path.join(dir, "intents.jsonl");
+  }
+
+  async init(): Promise<void> {
+    await mkdir(path.dirname(this.file), { recursive: true });
+    try {
+      const raw = await readFile(this.file, "utf8");
+      for (const line of raw.split("\n")) {
+        if (!line.trim()) continue;
+        try {
+          const intent = JSON.parse(line) as StoredIntent;
+          if (intent.id) this.latest.set(intent.id, intent);
+        } catch {
+          // Ignore malformed lines from a previous run.
+        }
+      }
+    } catch {
+      // First run.
+    }
+  }
+
+  get(id: string): StoredIntent | undefined {
+    return this.latest.get(id);
+  }
+
+  list(storeId?: string): StoredIntent[] {
+    const all = [...this.latest.values()];
+    return storeId ? all.filter((intent) => intent.storeId === storeId) : all;
+  }
+
+  async save(intent: StoredIntent): Promise<StoredIntent> {
+    const updated: StoredIntent = { ...intent, updatedAt: new Date().toISOString() };
+    this.latest.set(updated.id, updated);
+    await appendFile(this.file, `${JSON.stringify(updated)}\n`, "utf8");
+    return updated;
+  }
+}
 
 /**
  * Append-only JSONL store for the capture spike.
