@@ -24,6 +24,7 @@ class BankNotificationListener : NotificationListenerService() {
             text = text,
             bigText = bigText,
             subText = subText,
+            parsed = BankParsers.parse(sbn.packageName, title, text, bigText),
         )
         EventQueue.onCaptured(this, event)
     }
