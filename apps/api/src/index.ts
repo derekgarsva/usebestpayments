@@ -134,6 +134,9 @@ function sendJson(res: ServerResponse, status: number, payload: unknown): void {
   res.writeHead(status, {
     "content-type": "application/json; charset=utf-8",
     "content-length": Buffer.byteLength(body),
+    "access-control-allow-origin": "*",
+    "access-control-allow-headers": "content-type, x-device-id, x-timestamp, x-signature",
+    "access-control-allow-methods": "GET, POST, OPTIONS",
   });
   res.end(body);
 }
@@ -202,6 +205,15 @@ function parseEvent(body: string): DevEvent | null {
 
 const server = createServer((req, res) => {
   void (async () => {
+    if (req.method === "OPTIONS") {
+      res.writeHead(204, {
+        "access-control-allow-origin": "*",
+        "access-control-allow-headers": "content-type, x-device-id, x-timestamp, x-signature",
+        "access-control-allow-methods": "GET, POST, OPTIONS",
+      });
+      res.end();
+      return;
+    }
     const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
 
     if (req.method === "GET" && url.pathname === "/health") {
