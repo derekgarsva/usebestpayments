@@ -20,6 +20,7 @@ export type DevEvent = {
   reference?: string;
   concept?: string;
   destinationAccount?: string;
+  parserVersion?: string;
 };
 
 export type IntentStatus = "pending" | "matched" | "confirmed" | "review" | "rejected" | "expired";
@@ -27,6 +28,7 @@ export type IntentStatus = "pending" | "matched" | "confirmed" | "review" | "rej
 export type StoredIntent = {
   id: string;
   storeId: string;
+  externalRef?: string;
   shortCode: string;
   amountMinor: number;
   currency: string;
@@ -37,6 +39,65 @@ export type StoredIntent = {
   createdAt: string;
   updatedAt: string;
 };
+
+export type OutboxType = "payment.confirmed" | "payment.review_required" | "payment.rejected";
+export type OutboxStatus = "pending" | "delivered" | "failed";
+
+export type OutboxEvent = {
+  id: string;
+  storeId: string;
+  intentId: string;
+  type: OutboxType;
+  payload: Record<string, unknown>;
+  status: OutboxStatus;
+  attempts: number;
+  lastError?: string;
+  createdAt: string;
+  deliveredAt?: string;
+};
+
+/** Transactional-outbox style store: append-only snapshots, last row per id wins. */
+export class OutboxStore {
+  private readonly file: string;
+  private readonly latest = new Map<string, OutboxEvent>();
+
+  constructor(dir = process.env.UBP_DATA_DIR ?? "data") {
+    this.file = path.join(dir, "outbox.jsonl");
+  }
+
+  async init(): Promise<void> {
+    await mkdir(path.dirname(this.file), { recursive: true });
+    try {
+      const raw = await readFile(this.file, "utf8");
+      for (const line of raw.split("\n")) {
+        if (!line.trim()) continue;
+        try {
+          const event = JSON.parse(line) as OutboxEvent;
+          if (event.id) this.latest.set(event.id, event);
+        } catch {
+          // Ignore malformed lines from a previous run.
+        }
+      }
+    } catch {
+      // First run.
+    }
+  }
+
+  list(storeId?: string): OutboxEvent[] {
+    const all = [...this.latest.values()];
+    return storeId ? all.filter((e) => e.storeId === storeId) : all;
+  }
+
+  pending(): OutboxEvent[] {
+    return [...this.latest.values()].filter((e) => e.status !== "delivered");
+  }
+
+  async save(event: OutboxEvent): Promise<OutboxEvent> {
+    this.latest.set(event.id, event);
+    await appendFile(this.file, `${JSON.stringify(event)}\n`, "utf8");
+    return event;
+  }
+}
 
 /** Append-only intent snapshots; the last row for an id wins. */
 export class IntentStore {

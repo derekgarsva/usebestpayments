@@ -2,11 +2,21 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { Evidence, PaymentIntent, Tier } from "./engine/domain.js";
 import { matchEvidence } from "./engine/matching.js";
-import { verifySignature } from "./hmac.js";
-import { EventStore, IntentStore, type DevEvent, type StoredIntent } from "./store.js";
+import { signPayload, verifySignature } from "./hmac.js";
+import {
+  EventStore,
+  IntentStore,
+  OutboxStore,
+  type DevEvent,
+  type OutboxEvent,
+  type OutboxType,
+  type StoredIntent,
+} from "./store.js";
 
 const PORT = Number(process.env.PORT ?? 8787);
 const SECRET = process.env.DEV_HMAC_SECRET ?? "ubp-dev-secret";
+const WEBHOOK_URL = process.env.UBW_WEBHOOK_URL ?? "";
+const WEBHOOK_SECRET = process.env.UBW_WEBHOOK_SECRET ?? "ubp-webhook-dev-secret";
 const MAX_SKEW_MS = 5 * 60 * 1000;
 const MAX_BODY_BYTES = 64 * 1024;
 const MAX_FIELD = 10_000;
@@ -15,7 +25,67 @@ const store = new EventStore();
 await store.init();
 const intents = new IntentStore();
 await intents.init();
+const outbox = new OutboxStore();
+await outbox.init();
 const HOUR_MS = 60 * 60 * 1000;
+
+/** Persiste un evento de salida y trata de entregarlo de inmediato (firmado). */
+async function emit(intent: StoredIntent, type: OutboxType, extra: Record<string, unknown>): Promise<OutboxEvent> {
+  const event: OutboxEvent = {
+    id: randomUUID(),
+    storeId: intent.storeId,
+    intentId: intent.id,
+    type,
+    payload: {
+      eventId: randomUUID(),
+      type,
+      timestamp: new Date().toISOString(),
+      intentId: intent.id,
+      storeId: intent.storeId,
+      externalRef: intent.externalRef ?? null,
+      shortCode: intent.shortCode,
+      amountMinor: intent.amountMinor,
+      currency: intent.currency,
+      status: intent.status,
+      ...extra,
+    },
+    status: "pending",
+    attempts: 0,
+    createdAt: new Date().toISOString(),
+  };
+  await outbox.save(event);
+  return deliver(event);
+}
+
+async function deliver(event: OutboxEvent): Promise<OutboxEvent> {
+  if (!WEBHOOK_URL) return event;
+  const body = JSON.stringify(event.payload);
+  const timestamp = Date.now().toString();
+  const attempt: OutboxEvent = { ...event, attempts: event.attempts + 1 };
+  try {
+    const res = await fetch(WEBHOOK_URL, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-ubp-event-id": event.id,
+        "x-ubp-timestamp": timestamp,
+        "x-ubp-signature": signPayload(WEBHOOK_SECRET, timestamp, body),
+      },
+      body,
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const delivered: OutboxEvent = { ...attempt, status: "delivered", deliveredAt: new Date().toISOString(), lastError: undefined };
+    await outbox.save(delivered);
+    console.log(`[webhook] ${event.type} delivered (${event.intentId})`);
+    return delivered;
+  } catch (err) {
+    const failed: OutboxEvent = { ...attempt, status: "failed", lastError: err instanceof Error ? err.message : String(err) };
+    await outbox.save(failed);
+    console.log(`[webhook] ${event.type} failed (${event.intentId}): ${failed.lastError}`);
+    return failed;
+  }
+}
 
 function makeShortCode(): string {
   const alphabet = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
@@ -104,7 +174,8 @@ function parseEvent(body: string): DevEvent | null {
   if (direction !== undefined && direction !== "in" && direction !== "out" && direction !== "unknown") return null;
   if (data.amountMinor !== undefined && (typeof data.amountMinor !== "number" || !Number.isFinite(data.amountMinor))) return null;
   if (!validField(data.storeId) || !validField(data.bankCode) || !validField(data.currency)
-      || !validField(data.reference) || !validField(data.concept) || !validField(data.destinationAccount)) {
+      || !validField(data.reference) || !validField(data.concept) || !validField(data.destinationAccount)
+      || !validField(data.parserVersion)) {
     return null;
   }
   return {
@@ -125,6 +196,7 @@ function parseEvent(body: string): DevEvent | null {
     reference: data.reference as string | undefined,
     concept: data.concept as string | undefined,
     destinationAccount: data.destinationAccount as string | undefined,
+    parserVersion: data.parserVersion as string | undefined,
   };
 }
 
@@ -204,12 +276,24 @@ const server = createServer((req, res) => {
           }
         }
         if (best && best.result.tier !== "T3") {
-          if (best.result.tier === "T1") {
-            await intents.save({ ...best.intent, status: "matched" });
-          }
+          const tier = best.result.tier;
+          const updated = await intents.save({
+            ...best.intent,
+            status: tier === "T1" ? "confirmed" : "review",
+          });
+          await emit(updated, tier === "T1" ? "payment.confirmed" : "payment.review_required", {
+            tier,
+            score: best.result.score,
+            reasons: best.result.reasons,
+            evidenceId: event.eventId,
+            bankCode: event.bankCode ?? null,
+            reference: event.reference ?? null,
+            parserVersion: event.parserVersion ?? null,
+            actor: "engine",
+          });
           match = {
             intentId: best.intent.id,
-            tier: best.result.tier,
+            tier,
             score: best.result.score,
             reasons: best.result.reasons,
           };
@@ -252,6 +336,7 @@ const server = createServer((req, res) => {
       const intent = await intents.save({
         id: randomUUID(),
         storeId: data.storeId,
+        externalRef: typeof data.externalRef === "string" && data.externalRef ? data.externalRef : undefined,
         shortCode: typeof data.shortCode === "string" && data.shortCode ? data.shortCode : makeShortCode(),
         amountMinor: data.amountMinor,
         currency: typeof data.currency === "string" && data.currency ? data.currency : "VES",
@@ -269,6 +354,70 @@ const server = createServer((req, res) => {
     if (req.method === "GET" && url.pathname === "/v1/intents") {
       const storeId = url.searchParams.get("storeId") ?? undefined;
       sendJson(res, 200, { intents: intents.list(storeId) });
+      return;
+    }
+
+    const decideMatch = url.pathname.match(/^\/v1\/intents\/([^/]+)\/decide$/);
+    if (req.method === "POST" && decideMatch) {
+      const intentId = decodeURIComponent(decideMatch[1] ?? "");
+      const current = intents.get(intentId);
+      if (!current) {
+        sendJson(res, 404, { error: "intent not found" });
+        return;
+      }
+      if (current.status === "confirmed" || current.status === "rejected" || current.status === "expired") {
+        sendJson(res, 409, { error: `intent already ${current.status}` });
+        return;
+      }
+      let body: string;
+      try {
+        body = await readBody(req);
+      } catch {
+        sendJson(res, 413, { error: "body too large" });
+        return;
+      }
+      let raw: unknown;
+      try {
+        raw = JSON.parse(body);
+      } catch {
+        sendJson(res, 400, { error: "invalid json" });
+        return;
+      }
+      const data = (raw ?? {}) as Record<string, unknown>;
+      const outcome = data.outcome;
+      if (outcome !== "confirm" && outcome !== "reject") {
+        sendJson(res, 400, { error: "outcome must be confirm or reject" });
+        return;
+      }
+      const actor = typeof data.actor === "string" && data.actor ? data.actor : "merchant";
+      const reason = typeof data.reason === "string" && data.reason ? data.reason : undefined;
+      const updated = await intents.save({
+        ...current,
+        status: outcome === "confirm" ? "confirmed" : "rejected",
+      });
+      const webhook = await emit(updated, outcome === "confirm" ? "payment.confirmed" : "payment.rejected", {
+        actor,
+        reason: reason ?? null,
+        manual: true,
+      });
+      sendJson(res, 200, { intent: updated, webhook });
+      return;
+    }
+
+    if (req.method === "GET" && (url.pathname === "/v1/outbox" || url.pathname === "/v1/webhooks")) {
+      const storeId = url.searchParams.get("storeId") ?? undefined;
+      sendJson(res, 200, { events: outbox.list(storeId) });
+      return;
+    }
+
+    if (req.method === "POST" && url.pathname === "/v1/outbox/retry") {
+      let delivered = 0;
+      let failed = 0;
+      for (const event of outbox.pending()) {
+        const result = await deliver(event);
+        if (result.status === "delivered") delivered++; else failed++;
+      }
+      sendJson(res, 200, { delivered, failed });
       return;
     }
 
